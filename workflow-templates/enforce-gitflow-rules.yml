@@ -1,0 +1,276 @@
+name: Enforce GitFlow Rules
+# Documentation: docs/workflows/gitflow-compliance.md
+
+on:
+  pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review ]
+
+permissions:
+  pull-requests: write
+  contents: read
+  checks: read
+  statuses: read
+
+jobs:
+  validate-gitflow:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    outputs:
+      valid: ${{ steps.validation.outputs.valid }}
+      rule_name: ${{ steps.validation.outputs.rule_name }}
+      source_branch: ${{ steps.validation.outputs.source_branch }}
+      target_branch: ${{ steps.validation.outputs.target_branch }}
+      requires_manual_signoff: ${{ steps.validation.outputs.requires_manual_signoff }}
+      block_comment: ${{ steps.validation.outputs.block_comment }}
+
+    steps:
+      - name: Checkout with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate GitFlow rules
+        id: validation
+        uses: actions/github-script@v7
+        env:
+          SOURCE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            // Import dependencies
+            const core = require('@actions/core');
+            const github = require('@actions/github');
+            const { execSync } = require('child_process');
+
+            // Get input and context
+            const token = core.getInput('github-token');
+            const octokit = github.getOctokit(token);
+            const { context } = github;
+            const pr = context.payload.pull_request;
+            if (!pr) {
+              core.setFailed('This workflow requires a pull request event.');
+              return;
+            }
+
+            const source = process.env.SOURCE_BRANCH;
+            const target = process.env.TARGET_BRANCH;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
+            const gitflowRules = [
+              {
+                name: 'feature -> dev',
+                matches: branch => branch.startsWith('feature/'),
+                allowedTargets: ['dev'],
+                requiredLabels: ['bobby-ticketed'],
+                requiredStatuses: ['build', 'lint', 'security-scan'],
+                requiredTeamApprovals: [],
+                requiresManualSignoff: false
+              },
+              {
+                name: 'dev -> qa',
+                matches: branch => ['dev', 'develop'].includes(branch),
+                allowedTargets: ['qa'],
+                requiredLabels: ['bobby-ticketed'],
+                requiredStatuses: ['build', 'lint', 'security-scan', 'compliance-audit'],
+                requiredTeamApprovals: ['compliance-team'],
+                requiresManualSignoff: false
+              },
+              {
+                name: 'qa -> prod',
+                matches: branch => branch === 'qa',
+                allowedTargets: ['prod'],
+                requiredLabels: ['bobby-ticketed', 'release-approved'],
+                requiredStatuses: ['build', 'lint', 'security-scan', 'compliance-audit'],
+                requiredTeamApprovals: ['security-team', 'compliance-team', 'product-owners'],
+                requiresManualSignoff: true
+              },
+              {
+                name: 'release -> qa',
+                matches: branch => branch.startsWith('release/'),
+                allowedTargets: ['qa'],
+                requiredLabels: ['bobby-ticketed', 'release-ready'],
+                requiredStatuses: ['build', 'lint', 'security-scan', 'compliance-audit'],
+                requiredTeamApprovals: ['security-team', 'compliance-team', 'product-owners'],
+                requiresManualSignoff: true
+              },
+              {
+                name: 'hotfix -> prod',
+                matches: branch => branch.startsWith('hotfix/'),
+                allowedTargets: ['prod'],
+                requiredLabels: ['bobby-ticketed', 'hotfix-ready'],
+                requiredStatuses: ['build', 'lint', 'security-scan', 'compliance-audit'],
+                requiredTeamApprovals: ['security-team', 'compliance-team', 'product-owners'],
+                requiresManualSignoff: true
+              }
+            ];
+
+            const ticketPattern = /Bobby-\d+/i;
+            const ticketReference = ticketPattern.exec(pr.title || '') || ticketPattern.exec(pr.body || '');
+            const matchedRule = gitflowRules.find(rule => rule.matches(source) && rule.allowedTargets.includes(target));
+
+            const violations = [];
+            const missingStatuses = [];
+            const missingApprovals = [];
+            const missingLabels = [];
+            let ancestryChecked = false;
+
+            if (!matchedRule) {
+              violations.push(`Transition ${source} -> ${target} is not defined in the GitFlow policy.`);
+            }
+
+            if (matchedRule) {
+              const prLabels = (pr.labels || []).map(label => label.name.toLowerCase());
+              matchedRule.requiredLabels.forEach(label => {
+                if (!prLabels.includes(label.toLowerCase())) {
+                  missingLabels.push(label);
+                }
+              });
+
+              if (!ticketReference) {
+                violations.push('PR title/body lacks a Bobby-<number> ticket reference.');
+              }
+
+              const statusResponse = await octokit.rest.repos.getCombinedStatusForRef({
+                owner,
+                repo,
+                ref: pr.head.sha
+              });
+
+              const currentStatuses = statusResponse.data.statuses || [];
+              matchedRule.requiredStatuses.forEach(contextName => {
+                const successful = currentStatuses.some(entry => entry.context === contextName && entry.state === 'success');
+                if (!successful) {
+                  missingStatuses.push(contextName);
+                }
+              });
+
+              if (missingStatuses.length) {
+                violations.push(`Required status checks pending or failing: ${missingStatuses.join(', ')}.`);
+              }
+
+              const reviewResponse = await octokit.rest.pulls.listReviews({
+                owner,
+                repo,
+                pull_number: pr.number
+              });
+
+              const approvedLogins = new Set(
+                reviewResponse.data
+                  .filter(review => review.state === 'APPROVED')
+                  .map(review => review.user.login.toLowerCase())
+              );
+
+              for (const teamSlug of matchedRule.requiredTeamApprovals) {
+                try {
+                  const members = await octokit.paginate(octokit.rest.teams.listMembersInOrg, {
+                    org: owner,
+                    team_slug: teamSlug
+                  });
+
+                  const memberLogins = new Set(members.map(member => member.login.toLowerCase()));
+                  const approvedByTeam = [...approvedLogins].some(login => memberLogins.has(login));
+                  if (!approvedByTeam) {
+                    missingApprovals.push(teamSlug);
+                  }
+                } catch (error) {
+                  violations.push(`Unable to verify approvals for team ${teamSlug}. Ensure the org token has read:org scope and the team exists.`);
+                }
+              }
+
+              if (matchedRule.requiredTeamApprovals.length && missingApprovals.length) {
+                violations.push(`Approvals pending from: ${missingApprovals.join(', ')}.`);
+              }
+            }
+
+            if (target !== 'dev') {
+              try {
+                execSync(`git merge-base --is-ancestor origin/dev ${source}`, { stdio: 'ignore' });
+                ancestryChecked = true;
+              } catch (error) {
+                violations.push(`${source} must descend from dev before targeting ${target}. Merge latest dev locally first.`);
+              }
+            }
+
+            if (matchedRule && missingLabels.length) {
+              violations.push(`Branch lacks required labels: ${missingLabels.join(', ')}.`);
+            }
+
+            const ruleName = matchedRule ? matchedRule.name : 'undefined transition';
+            const statusSummary = matchedRule
+              ? matchedRule.requiredStatuses
+                  .map(contextName => `${contextName} ${missingStatuses.includes(contextName) ? '⚠️' : '✅'}`)
+                  .join(', ')
+              : 'n/a';
+            const approvalSummary = matchedRule && matchedRule.requiredTeamApprovals.length
+              ? matchedRule.requiredTeamApprovals
+                  .map(teamSlug => `${teamSlug} ${missingApprovals.includes(teamSlug) ? '⚠️' : '✅'}`)
+                  .join(', ')
+              : 'Not required';
+            const manualSignoff = matchedRule && matchedRule.requiresManualSignoff ? 'Yes (environment: compliance-review)' : 'No';
+            const ancestrySummary =
+              target === 'dev' ? 'Not applicable (dev target)' : ancestryChecked ? 'Dev ancestry confirmed' : 'Dev ancestry missing';
+            const ticketValue = ticketReference ? ticketReference[0] : 'missing';
+
+            const commentBody = `## 🚫 GitFlow Rule Violation (Automated Gate)
+
+            **Blocked**: \`${source} -> ${target}\`
+
+            **Rule**: ${ruleName}
+
+            ${violations.length ? `**Violations**: ${violations.join(' ')}` : '_All gates passed_'}
+
+            **Required labels**: ${matchedRule ? matchedRule.requiredLabels.join(', ') : 'n/a'}
+
+            **Status checks**: ${statusSummary}
+
+            **Approvals**: ${approvalSummary}
+
+            **Ticket**: ${ticketValue}
+
+            **Dev ancestry**: ${ancestrySummary}
+
+            **Manual signoff required**: ${manualSignoff}
+
+            **GitFlow Flow**: feature -> dev -> qa -> prod (hotfixes skip to prod).`;
+
+            core.setOutput('valid', violations.length === 0 ? 'true' : 'false');
+            core.setOutput('rule_name', ruleName);
+            core.setOutput('source_branch', source);
+            core.setOutput('target_branch', target);
+            core.setOutput('requires_manual_signoff', matchedRule && matchedRule.requiresManualSignoff ? 'true' : 'false');
+            core.setOutput('block_comment', commentBody);
+
+      - name: Annotate blocked PR
+        if: steps.validation.outputs.valid != 'true'
+        uses: actions/github-script@v7
+        env:
+          BLOCK_COMMENT: ${{ steps.validation.outputs.block_comment }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { context } = require('@actions/github');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: process.env.BLOCK_COMMENT
+            });
+
+      - name: Fail when GitFlow is invalid
+        if: steps.validation.outputs.valid != 'true'
+        run: |
+          echo "GitFlow validation failed. Review the comment added to the PR."
+          exit 1
+
+  compliance-signoff:
+    needs: validate-gitflow
+    if: needs.validate-gitflow.outputs.valid == 'true' && needs.validate-gitflow.outputs.requires_manual_signoff == 'true'
+    runs-on: ubuntu-latest
+    environment: compliance-review
+    steps:
+      - name: Hold for manual compliance approval
+        run: |
+          echo "Release/hotfix merge requires explicit compliance approval."
+          echo "Target branch: ${{ needs.validate-gitflow.outputs.target_branch }}"

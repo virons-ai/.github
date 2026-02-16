@@ -1,0 +1,61 @@
+name: Sync to Copilot Global Instructions
+
+on:
+  push:
+    branches:
+      - dev
+      - main
+    paths:
+      - '../../.aiassistant/rules/**'
+      - '.github/workflows/**'
+      - 'scripts/validation/**'
+      - 'scripts/compliance/**'
+      - 'docs/CONTRIBUTING.md'
+      - 'docs/CODE_OF_CONDUCT.md'
+      - 'docs/SECURITY.md'
+      - 'biome.json'
+      - 'tsconfig.json'
+      - '.gitignore'
+      - '.husky/**'
+
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Target branch in copilot-global-instructions'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - main
+
+permissions:
+  contents: read
+
+jobs:
+  notify-copilot-repo:
+    name: Trigger Sync in Copilot Global Instructions
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Trigger sync workflow
+        uses: peter-evans/repository-dispatch@v3
+        with:
+          token: ${{ secrets.COPILOT_REPO_PAT }}
+          repository: bobby-org/copilot-global-instructions
+          event-type: sync-from-foundation
+          client-payload: |
+            {
+              "source_branch": "${{ github.ref_name }}",
+              "target_branch": "${{ github.event.inputs.target_branch || 'dev' }}",
+              "triggered_by": "${{ github.actor }}",
+              "commit_sha": "${{ github.sha }}",
+              "commit_message": "${{ github.event.head_commit.message }}"
+            }
+
+      - name: Summary
+        run: |
+          echo "✅ Sync notification sent to copilot-global-instructions"
+          echo "📦 Source branch: ${{ github.ref_name }}"
+          echo "🎯 Target branch: ${{ github.event.inputs.target_branch || 'dev' }}"
+

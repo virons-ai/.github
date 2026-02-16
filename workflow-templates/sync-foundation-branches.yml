@@ -1,0 +1,79 @@
+name: Protect Foundation Branches
+# Documentation: docs/workflows/branch-protection.md
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'If true, only summaries the desired actions without pushing.'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: protect-branches
+  cancel-in-progress: true
+
+jobs:
+  sync-branches:
+    runs-on: ubuntu-latest
+    env:
+      TARGET_BRANCHES: dev qa prod
+      DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare repository
+        run: |
+          git config user.name "GitHub Actions"
+          git config user.email "actions@github.com"
+          git fetch --prune origin
+          git reset --hard origin/main
+
+      - name: Sync foundation branches
+        run: |
+          set -euo pipefail
+          branch_payload=()
+          for branch in $TARGET_BRANCHES; do
+            echo "\n→ syncing $branch"
+            if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+              git checkout "$branch"
+              git reset --hard "origin/$branch"
+              if git merge --ff-only origin/main >/dev/null 2>&1; then
+                status="fast-forward"
+              else
+                status="manual merge required"
+              fi
+            else
+              git checkout -b "$branch" origin/main
+              status="created"
+            fi
+
+            if [ "${DRY_RUN,,}" != 'true' ]; then
+              git push origin "$branch" --force-with-lease
+            else
+              echo "Dry run: skipping push for $branch"
+            fi
+
+            branch_payload+=("- $branch: $status")
+          done
+
+          printf '%s\n' "${branch_payload[@]}"
+
+      - name: Summary
+        run: |
+          echo "## Branch sync summary"
+          for branch in $TARGET_BRANCHES; do
+            sha=$(git rev-parse origin/$branch 2>/dev/null || echo 'not created')
+            echo "- $branch: $sha"
+          done

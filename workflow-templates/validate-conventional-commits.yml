@@ -1,0 +1,217 @@
+name: 🔤 Validate Conventional Commits (Virons Fintech)
+# Triggers: PR events (opened, synchronize, reopened).
+# Purpose: Validate commit messages follow Conventional Commits standard.
+# Required checks: Commit format, type, scope validation.
+# Owner: fintech-ops and compliance-team.
+# Related docs: docs/08-admin/style-guides/COMMITS.md
+# Documentation: docs/08-admin/workflows/gitflow-compliance.md
+# Compliance: EU AI Act (traceability), GDPR (audit logs), DORA (change logs)
+
+env:
+  ENTERPRISE_NAME: "Virons Fintech"
+  ORG_SLUG: "virons.ai"
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: write
+  contents: read
+  checks: write
+
+jobs:
+  validate-conventional-commits:
+    name: 🔤 Validate Conventional Commits
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.draft == false
+    outputs:
+      valid: ${{ steps.validation.outputs.valid }}
+      violations: ${{ steps.validation.outputs.violations }}
+      correlation-id: ${{ steps.context.outputs.correlation-id }}
+      timestamp: ${{ steps.context.outputs.timestamp }}
+
+    steps:
+      - name: 📋 Extract Context & Correlation ID
+        id: context
+        run: |
+          echo "correlation-id=${{ github.run_id }}-${{ github.run_attempt }}" >> $GITHUB_OUTPUT
+          echo "timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
+
+      - name: 📦 Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 🔤 Validate Conventional Commits
+        id: validation
+        run: |
+          set +e
+          
+          # Valid commit types (Virons Fintech standard)
+          VALID_TYPES="feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert|security|compliance|esg"
+          
+          # Valid scopes (domain-specific)
+          VALID_SCOPES="api|auth|vault|agents|workflows|portfolio|risk|esg|compliance|payments|backend|frontend|devops|security|aws|database|mcp|cli|server|lib|types|examples"
+          
+          # Get commits in the PR
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          
+          # Validate each commit
+          VIOLATIONS=""
+          COMMIT_COUNT=0
+          VALID_COUNT=0
+          
+          git log --pretty=format:"%H %s" "${BASE_SHA}..${HEAD_SHA}" | while read SHA SUBJECT; do
+            COMMIT_COUNT=$((COMMIT_COUNT+1))
+            
+            # Extract type(scope): subject format
+            if [[ $SUBJECT =~ ^($VALID_TYPES)\(($VALID_SCOPES)\):[[:space:]].{1,} ]]; then
+              TYPE="${BASH_REMATCH[1]}"
+              SCOPE="${BASH_REMATCH[2]}"
+              
+              # Additional validation rules
+              
+              # Rule 1: Subject must be <= 100 characters
+              if (( ${#SUBJECT} > 100 )); then
+                VIOLATIONS="${VIOLATIONS}commit ${SHA:0:7}: subject exceeds 100 chars (${#SUBJECT} chars)\n"
+              else
+                VALID_COUNT=$((VALID_COUNT+1))
+              fi
+              
+              # Rule 2: Type-specific validation
+              if [[ "$TYPE" == "feat" ]]; then
+                # Features should mention what was added
+                if [[ ! $SUBJECT =~ (add|create|implement|enable) ]]; then
+                  echo "⚠️ warning: feat($SCOPE) should use 'add', 'create', 'implement', or 'enable'"
+                fi
+              elif [[ "$TYPE" == "fix" ]]; then
+                # Fixes should mention what was fixed
+                if [[ ! $SUBJECT =~ (fix|correct|resolve|handle) ]]; then
+                  echo "⚠️ warning: fix($SCOPE) should use 'fix', 'correct', 'resolve', or 'handle'"
+                fi
+              elif [[ "$TYPE" == "security" ]]; then
+                # Security commits should be security-critical
+                echo "🔒 security commit detected: ${SHA:0:7}"
+              elif [[ "$TYPE" == "compliance" ]]; then
+                # Compliance commits should reference regulation
+                echo "⚖️  compliance commit detected: ${SHA:0:7}"
+              elif [[ "$TYPE" == "esg" ]]; then
+                # ESG commits (Virons-specific)
+                echo "🌱 ESG commit detected: ${SHA:0:7}"
+              fi
+            else
+              # Invalid format
+              VIOLATIONS="${VIOLATIONS}commit ${SHA:0:7}: does not follow Conventional Commits format\n"
+              VIOLATIONS="${VIOLATIONS}  Expected: type(scope): subject\n"
+              VIOLATIONS="${VIOLATIONS}  Valid types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert, security, compliance, esg\n"
+              VIOLATIONS="${VIOLATIONS}  Valid scopes: api, auth, vault, agents, workflows, portfolio, risk, esg, compliance, payments, backend, frontend, devops, security, aws, database, mcp, cli, server, lib, types, examples\n"
+              VIOLATIONS="${VIOLATIONS}  Actual: ${SUBJECT}\n"
+            fi
+          done
+          
+          if [ -z "$VIOLATIONS" ]; then
+            echo "valid=true" >> $GITHUB_OUTPUT
+            echo "violations=" >> $GITHUB_OUTPUT
+          else
+            echo "valid=false" >> $GITHUB_OUTPUT
+            echo "violations<<EOF" >> $GITHUB_OUTPUT
+            echo -e "$VIOLATIONS" >> $GITHUB_OUTPUT
+            echo "EOF" >> $GITHUB_OUTPUT
+          fi
+
+      - name: ✅ Comment on Passing Commits
+        if: steps.validation.outputs.valid == 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const comment = `✅ **Conventional Commits Validated**
+
+All commits in this PR follow the Conventional Commits standard.
+
+**Commit Format**: \`type(scope): subject\`
+
+**Valid Types**: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert, security, compliance, esg
+
+**Valid Scopes**: api, auth, vault, agents, portfolio, risk, esg, compliance, payments, backend, frontend, devops, security, aws, database, mcp
+
+**Compliance Frameworks**:
+- ✅ DORA Article 10 (Change logging and traceability)
+- ✅ EU AI Act Article 12 (Change documentation)
+- ✅ GDPR Article 32 (Audit trail security)
+
+For more information, see [Commits Style Guide](https://github.com/bobby-org/foundation-scaffolds/blob/main/docs/08-admin/style-guides/COMMITS.md)`;
+            
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: comment
+            });
+
+      - name: ⛔ Comment on Violation
+        if: steps.validation.outputs.valid != 'true'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const violations = `${{ steps.validation.outputs.violations }}`;
+            
+            const comment = `❌ **Conventional Commits Validation Failed**
+
+The following commits do not follow the Conventional Commits standard:
+
+\`\`\`
+${violations}
+\`\`\`
+
+**Expected Format**: \`type(scope): subject ≤ 100 chars\`
+
+**Valid Types**: 
+- \`feat\` - New feature
+- \`fix\` - Bug fix
+- \`docs\` - Documentation changes
+- \`style\` - Code formatting
+- \`refactor\` - Code refactoring
+- \`perf\` - Performance improvement
+- \`test\` - Test changes
+- \`build\` - Build system changes
+- \`ci\` - CI/CD changes
+- \`chore\` - Maintenance
+- \`revert\` - Revert previous commit
+- \`security\` - Security improvements (PSD2, GDPR, etc.)
+- \`compliance\` - Compliance changes (regulatory)
+- \`esg\` - ESG-related changes (Virons-specific)
+
+**Valid Scopes**: api, auth, vault, agents, workflows, portfolio, risk, esg, compliance, payments, backend, frontend, devops, security, aws, database, mcp, cli, server, lib, types, examples
+
+**Examples**:
+- ✅ \`feat(portfolio): add ESG-weighted rebalancing\`
+- ✅ \`fix(risk): correct Basel III capital calculation\`
+- ✅ \`security(auth): enforce JWT expiry validation\`
+- ✅ \`compliance(gdpr): implement right-to-erasure endpoint\`
+- ✅ \`esg(scoring): integrate MSCI ESG ratings\`
+
+**To fix**: 
+1. Amend commits: \`git commit --amend\`
+2. Force push: \`git push origin <branch> --force-with-lease\`
+
+**More info**: [Commits Style Guide](https://github.com/bobby-org/foundation-scaffolds/blob/main/docs/08-admin/style-guides/COMMITS.md)
+
+**Compliance**: DORA Article 10, EU AI Act Article 12, GDPR Article 32`;
+            
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: comment
+            });
+
+      - name: 💥 Fail When Commits Invalid
+        if: steps.validation.outputs.valid != 'true'
+        run: |
+          echo "❌ Conventional Commits validation failed"
+          echo "Review the comment added to the PR for details"
+          exit 1

@@ -1,0 +1,322 @@
+name: 📊 Sync to Virons AI Organization Project (Project #1)
+# Triggers: issues and pull_request_target events.
+# Purpose: Sync issue and PR status to Virons AI Project #1 based on labels.
+# Project URL: https://github.com/orgs/virons-ai/projects/1/views/1
+# Required checks: n/a.
+# Owner: platform-ops.
+# Related docs: docs/08-admin/workflows/project-sync.md
+# Documentation: docs/08-admin/workflows/project-sync.md
+# Compliance: EU AI Act, GDPR, DORA, BaFin MaRisk, SOC 2
+
+env:
+  ENTERPRISE_NAME: "Virons Fintech"
+  ORG_SLUG: "virons.ai"
+  DEFAULT_OWNERS: "amjad-alissa,bobby-admin"
+  VIRONS_PROJECT_URL: "https://github.com/orgs/virons-ai/projects/1/views/1"
+
+on:
+  issues:
+    types: [ opened, labeled, reopened, closed ]
+  pull_request_target:
+    types: [ opened, labeled, reopened, closed, synchronize ]
+
+permissions:
+  issues: write
+  pull-requests: write
+  repository-projects: write
+
+jobs:
+  ###########################################
+  # CONTEXT EXTRACTION
+  ###########################################
+  extract-context:
+    name: 📋 Extract Context & Correlation ID
+    runs-on: ubuntu-latest
+    outputs:
+      correlation-id: ${{ steps.context.outputs.correlation-id }}
+      timestamp: ${{ steps.context.outputs.timestamp }}
+      content-type: ${{ steps.context.outputs.content-type }}
+      content-number: ${{ steps.context.outputs.content-number }}
+      content-title: ${{ steps.context.outputs.content-title }}
+      content-url: ${{ steps.context.outputs.content-url }}
+    steps:
+      - name: 📋 Extract Context
+        id: context
+        run: |
+          echo "correlation-id=${{ github.run_id }}-${{ github.run_attempt }}" >> $GITHUB_OUTPUT
+          echo "timestamp=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> $GITHUB_OUTPUT
+          if [ "${{ github.event_name }}" == "pull_request_target" ]; then
+            echo "content-type=PullRequest" >> $GITHUB_OUTPUT
+            echo "content-number=${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+            echo "content-title=${{ github.event.pull_request.title }}" >> $GITHUB_OUTPUT
+            echo "content-url=${{ github.event.pull_request.html_url }}" >> $GITHUB_OUTPUT
+          else
+            echo "content-type=Issue" >> $GITHUB_OUTPUT
+            echo "content-number=${{ github.event.issue.number }}" >> $GITHUB_OUTPUT
+            echo "content-title=${{ github.event.issue.title }}" >> $GITHUB_OUTPUT
+            echo "content-url=${{ github.event.issue.html_url }}" >> $GITHUB_OUTPUT
+          fi
+
+  ###########################################
+  # PROJECT SYNC - VIRONS AI PROJECT #1
+  ###########################################
+  sync-to-virons-project:
+    name: 📊 Sync to Virons AI Project #1
+    runs-on: ubuntu-latest
+    needs: extract-context
+    env:
+      VIRONS_PROJECT_ID: ${{ secrets.VIRONS_AI_PROJECT_1_ID }}
+      VIRONS_STATUS_FIELD_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_FIELD_ID }}
+      VIRONS_FEATURE_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_FEATURE_OPTION_ID }}
+      VIRONS_BUG_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_BUG_OPTION_ID }}
+      VIRONS_HOTFIX_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_HOTFIX_OPTION_ID }}
+      VIRONS_RELEASE_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_RELEASE_OPTION_ID }}
+      VIRONS_SECURITY_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_SECURITY_OPTION_ID }}
+      VIRONS_COMPLIANCE_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_COMPLIANCE_OPTION_ID }}
+      VIRONS_DEFAULT_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_DEFAULT_OPTION_ID }}
+    permissions:
+      issues: write
+      pull-requests: write
+      repository-projects: write
+    steps:
+      - name: 📦 Checkout
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github
+
+      - name: 📊 Sync Issue/PR to Virons AI Project #1
+        uses: actions/github-script@v7
+        env:
+          PROJECT_PAT: ${{ secrets.VIRONS_AI_PROJECT_PAT }}
+          CORRELATION_ID: ${{ needs.extract-context.outputs.correlation-id }}
+        with:
+          github-token: ${{ secrets.VIRONS_AI_PROJECT_PAT }}
+          script: |
+            const core = require('@actions/core');
+            const github = require('@actions/github');
+            const { context } = github;
+
+            const octokit = github.getOctokit(core.getInput('github-token'));
+            const projectId = process.env.VIRONS_PROJECT_ID;
+
+            if (!projectId) {
+              core.warning('Missing `VIRONS_AI_PROJECT_1_ID`. Skipping Virons AI project sync. Configure secret VIRONS_AI_PROJECT_1_ID to enable.');
+              return;
+            }
+
+            const target = context.payload.issue || context.payload.pull_request;
+            if (!target) {
+              core.setFailed('Workflow must be triggered by issue or pull request.');
+              return;
+            }
+
+            core.info(`📊 Syncing ${context.payload.pull_request ? 'PR' : 'Issue'} #${target.number} to Virons AI Project #1`);
+            core.info(`   Correlation ID: ${process.env.CORRELATION_ID}`);
+
+            const contentId = target.node_id;
+            const labels = (target.labels || []).map(label => label.name.toLowerCase());
+
+            // Status mapping based on labels
+            const statusMappings = [
+              { label: /^feature/, option: process.env.VIRONS_FEATURE_OPTION_ID, name: 'feature' },
+              { label: /^bug/, option: process.env.VIRONS_BUG_OPTION_ID, name: 'bug' },
+              { label: /^hotfix/, option: process.env.VIRONS_HOTFIX_OPTION_ID, name: 'hotfix' },
+              { label: /^release/, option: process.env.VIRONS_RELEASE_OPTION_ID, name: 'release' },
+              { label: /^security/, option: process.env.VIRONS_SECURITY_OPTION_ID, name: 'security' },
+              { label: /^compliance/, option: process.env.VIRONS_COMPLIANCE_OPTION_ID, name: 'compliance' }
+            ];
+
+            const findOption = () => {
+              for (const mapping of statusMappings) {
+                if (labels.some(label => mapping.label.test(label))) {
+                  return mapping.option;
+                }
+              }
+              return process.env.VIRONS_DEFAULT_OPTION_ID;
+            };
+
+            const statusOptionId = findOption();
+
+            // Check if item already exists in project
+            const fetchProjectItem = async () => {
+              const query = `
+                query ($contentId: ID!) {
+                  node(id: $contentId) {
+                    ... on Issue {
+                      projectItems(first: 100) {
+                        nodes {
+                          id
+                          project {
+                            id
+                          }
+                        }
+                      }
+                    }
+                    ... on PullRequest {
+                      projectItems(first: 100) {
+                        nodes {
+                          id
+                          project {
+                            id
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              `;
+              const response = await octokit.graphql(query, { contentId });
+              const projectItems = response?.node?.projectItems?.nodes || [];
+              return projectItems.find(item => item.project?.id === projectId)?.id;
+            };
+
+            // Create project item if not exists
+            const createProjectItem = async () => {
+              const mutation = `
+                mutation ($projectId: ID!, $contentId: ID!) {
+                  addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+                    item {
+                      id
+                    }
+                  }
+                }
+              `;
+              const response = await octokit.graphql(mutation, { projectId, contentId });
+              return response.addProjectV2ItemById?.item?.id;
+            };
+
+            // Update project item status
+            const updateProjectItemStatus = async (itemId, fieldValue) => {
+              const mutation = `
+                mutation ($projectId: ID!, $itemId: ID!, $fieldId: ID!, $value: ProjectV2FieldValue!) {
+                  updateProjectV2ItemFieldValue(input: { projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: $value }) {
+                    projectV2Item {
+                      id
+                    }
+                  }
+                }
+              `;
+              return octokit.graphql(mutation, {
+                projectId,
+                itemId,
+                fieldId: process.env.VIRONS_STATUS_FIELD_ID,
+                value: { singleSelectOptionId: fieldValue }
+              });
+            };
+
+            try {
+              let itemId = await fetchProjectItem();
+
+              if (!itemId) {
+                core.info(`   Creating new project item...`);
+                itemId = await createProjectItem();
+              } else {
+                core.info(`   Found existing project item: ${itemId}`);
+              }
+
+              if (statusOptionId && process.env.VIRONS_STATUS_FIELD_ID) {
+                core.info(`   Updating status field...`);
+                await updateProjectItemStatus(itemId, statusOptionId);
+                core.info(`   ✅ Status updated successfully`);
+              }
+
+              core.setOutput('sync-result', 'success');
+            } catch (error) {
+              core.warning(`Failed to sync to Virons AI Project #1: ${error.message}`);
+              core.setOutput('sync-result', 'failed');
+            }
+
+  ###########################################
+  # COMPLIANCE REPORTING
+  ###########################################
+  sync-report:
+    name: 📊 Sync Status Report
+    runs-on: ubuntu-latest
+    needs: [ extract-context, sync-to-virons-project ]
+    if: always()
+    permissions:
+      checks: write
+    steps:
+      - name: 📈 Create Sync Status Check
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const core = require('@actions/core');
+            const github = require('@actions/github');
+
+            const contentType = '${{ needs.extract-context.outputs.content-type }}';
+            const contentNumber = '${{ needs.extract-context.outputs.content-number }}';
+            const contentTitle = '${{ needs.extract-context.outputs.content-title }}';
+            const correlationId = '${{ needs.extract-context.outputs.correlation-id }}';
+            const timestamp = '${{ needs.extract-context.outputs.timestamp }}';
+            const syncResult = '${{ needs.sync-to-virons-project.outputs.sync-result }}';
+
+            const checkStatus = syncResult === 'success' ? 'completed' : 'completed';
+            const checkConclusion = syncResult === 'success' ? 'success' : 'neutral';
+
+            const check = await github.rest.checks.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: '📊 Virons AI Project #1 Sync Status',
+              head_sha: context.sha,
+              status: checkStatus,
+              conclusion: checkConclusion,
+              completed_at: new Date().toISOString(),
+              output: {
+                title: '📊 Virons AI Project #1 Sync Status',
+                summary: syncResult === 'success' 
+                  ? `Successfully synced ${contentType} #${contentNumber} to Virons AI Project #1`
+                  : `Sync to Virons AI Project #1 skipped or failed. Check repository secrets configuration.`,
+                text: `
+## 📊 Virons AI Organization Project Sync
+
+**Enterprise** : \`Virons Fintech\`
+**Organization** : \`virons.ai\`
+**Project** : Virons AI Project #1
+  **Project URL**: https://github.com/orgs/virons-ai/projects/1/views/1
+
+              ### Sync Details
+
+              - **Content Type**: ${contentType}
+              - **Content Number**: #${contentNumber}
+              - **Content Title**: ${contentTitle}
+              - **Correlation ID**: \`${correlationId}\`
+              - **Timestamp** : \`${timestamp}\`
+              - **Status** :
+                  ${syncResult === 'success' ? '✅ SUCCESS': '⚠️ SKIPPED/FAILED' }
+
+### Configuration Required
+
+To enable Virons AI Project sync, configure these repository secrets:
+
+  1. \`VIRONS_AI_PROJECT_1_ID\` - Project ID (obtain from GraphQL API)
+  2. \`VIRONS_AI_PROJECT_1_STATUS_FIELD_ID\` - Status field ID
+  3. \`VIRONS_AI_PROJECT_1_STATUS_FEATURE_OPTION_ID\` - Feature status option
+  4. \`VIRONS_AI_PROJECT_1_STATUS_BUG_OPTION_ID\` - Bug status option
+  5. \`VIRONS_AI_PROJECT_1_STATUS_HOTFIX_OPTION_ID\` - Hotfix status option
+  6. \`VIRONS_AI_PROJECT_1_STATUS_RELEASE_OPTION_ID\` - Release status option
+  7. \`VIRONS_AI_PROJECT_1_STATUS_SECURITY_OPTION_ID\` - Security status option
+  8. \`VIRONS_AI_PROJECT_1_STATUS_COMPLIANCE_OPTION_ID\` - Compliance status option
+  9. \`VIRONS_AI_PROJECT_1_STATUS_DEFAULT_OPTION_ID\` - Default status option
+  10. \`VIRONS_AI_PROJECT_PAT\` - Personal access token with organization project write access
+  
+  ### Compliance Frameworks
+  
+  ✅ **EU AI Act Article 15** — Issue and PR routing to central project
+  ✅ **GDPR Article 32** — Secure sync of content metadata
+  ✅ **DORA Article 10** — Change tracking in organization project
+  ✅ **BaFin MaRisk AT 7.2** — Centralized issue/PR tracking
+  ✅ **SOC 2 Type II** — Audit logging with correlation IDs
+
+---
+
+  *Virons Fintech Compliance Pipeline | Correlation ID: ${correlationId}*
+  `
+}
+});
+  
+  core.info('✅ Sync status check created');
+          core.info(`Correlation ID: ${correlationId}`);
+

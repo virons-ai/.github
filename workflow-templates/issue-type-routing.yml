@@ -1,0 +1,81 @@
+name: Route Issues by Type
+# Documentation: docs/workflows/issue-type-routing.md
+
+on:
+  issues:
+    types: [opened, labeled, reopened]
+
+permissions:
+  issues: write
+
+jobs:
+  assign-by-type:
+    runs-on: ubuntu-latest
+    env:
+      DEFAULT_ORG: bobby-org
+      DEFAULT_TEAM: platform-ops
+    steps:
+      - name: Route issue assignments
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const core = require('@actions/core');
+            const github = require('@actions/github');
+            const fs = require('fs');
+            const path = require('path');
+
+            const { context } = github;
+            const issue = context.payload.issue;
+            if (!issue) {
+              core.setFailed('This workflow must be triggered by an issue event.');
+              return;
+            }
+
+            const workspacePath = process.env.GITHUB_WORKSPACE || '.';
+            const typePath = path.join(workspacePath, '.github', 'issue-types.json');
+            let issueTypes = [];
+            try {
+              issueTypes = JSON.parse(fs.readFileSync(typePath, 'utf8'));
+            } catch (error) {
+              core.warning(`Unable to load issue types catalog: ${error.message}`);
+            }
+
+            const typeMap = new Map(
+              issueTypes.map(entry => [entry.name.toLowerCase(), entry])
+            );
+            const labelNames = (issue.labels || []).map(label => label.name.toLowerCase());
+            const matchedLabel = labelNames.find(name => typeMap.has(name));
+            if (!matchedLabel) {
+              core.info('No issue type label matched; skipping automated assignment.');
+              return;
+            }
+
+            const matchedType = typeMap.get(matchedLabel);
+            const category = matchedType?.category || 'issue';
+            const assigneeBuckets = {
+              dev: ['amjad-alissa'],
+              prod: ['amjad-alissa', 'bobby-admin'],
+              qa: ['amjad-alissa', 'bobby-admin'],
+              issue: ['amjad-alissa', 'bobby-admin']
+            };
+            const targetAssignees = assigneeBuckets[category] || assigneeBuckets.issue;
+
+            const existingAssignees = new Set(
+              (issue.assignees || []).map(assignee => assignee.login.toLowerCase())
+            );
+            const toAssign = targetAssignees.filter(assignee => !existingAssignees.has(assignee.toLowerCase()));
+
+            if (toAssign.length) {
+              await github.getOctokit(core.getInput('github-token')).rest.issues.addAssignees({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: issue.number,
+                assignees: toAssign
+              });
+              core.info(`Assigned ${toAssign.join(', ')} to issue #${issue.number} (category ${category}).`);
+            } else {
+              core.info(`Issue #${issue.number} already has the desired assignees for category ${category}.`);
+            }
+
+            core.info(`Default team for visibility: @${process.env.DEFAULT_ORG}/${process.env.DEFAULT_TEAM}.`);

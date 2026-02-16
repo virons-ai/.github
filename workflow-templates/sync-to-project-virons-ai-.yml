@@ -1,0 +1,186 @@
+name: Sync to virons-ai project
+# Documentation: docs/workflows/project-sync.md
+
+on:
+  issues:
+    types: [ opened, labeled, reopened, closed ]
+  pull_request_target:
+    types: [ opened, labeled, reopened, closed, synchronize ]
+
+permissions:
+  issues: write
+  pull-requests: write
+  repository-projects: write
+
+jobs:
+  sync-project:
+    runs-on: ubuntu-latest
+    env:
+      PROJECT_ID: ${{ secrets.VIRONS_AI_PROJECT_1_ID }}
+      STATUS_FIELD_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_FIELD_ID }}
+      FEATURE_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_FEATURE_OPTION_ID }}
+      BUG_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_BUG_OPTION_ID }}
+      HOTFIX_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_HOTFIX_OPTION_ID }}
+      RELEASE_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_RELEASE_OPTION_ID }}
+      SECURITY_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_SECURITY_OPTION_ID }}
+      DEFAULT_OPTION_ID: ${{ secrets.VIRONS_AI_PROJECT_1_STATUS_DEFAULT_OPTION_ID }}
+    steps:
+      - name: Sync Issue/PR to virons-ai Project #1
+        uses: actions/github-script@v7
+        env:
+          PROJECT_PAT: ${{ secrets.PROJECT_PAT }}
+        with:
+          github-token: ${{ secrets.PROJECT_PAT }}
+          script: |
+            const core = require('@actions/core');
+            const github = require('@actions/github');
+            const fs = require('fs');
+            const path = require('path');
+            const { context } = github;
+
+            const octokit = github.getOctokit(core.getInput('github-token'));
+            const projectId = process.env.PROJECT_ID;
+            if (!projectId) {
+              core.setFailed('Missing `PROJECT_ID`. Set the virons-ai Project #1 ID via secrets.');
+              return;
+            }
+
+            const target = context.payload.issue || context.payload.pull_request;
+            if (!target) {
+              core.setFailed('This workflow must be triggered by an issue or pull request.');
+              return;
+            }
+
+            const contentId = target.node_id;
+            const contentType = context.payload.pull_request ? 'PullRequest' : 'Issue';
+            const labels = (target.labels || []).map(label => label.name.toLowerCase());
+            const statusFieldId = process.env.STATUS_FIELD_ID;
+            const workspacePath = process.env.GITHUB_WORKSPACE || '.';
+            const labelsFilePath = path.join(workspacePath, '.github', 'labels.json');
+            const labelCatalog = (() => {
+              try {
+                return JSON.parse(fs.readFileSync(labelsFilePath, 'utf8'));
+              } catch (error) {
+                core.warning(`Unable to read label catalog at ${labelsFilePath}: ${error.message}`);
+                return [];
+              }
+            })();
+            const definedLabelNames = new Set(labelCatalog.map(label => label.name.toLowerCase()));
+            const warnMissingLabel = labelName => {
+              if (!definedLabelNames.has(labelName)) {
+                core.warning(`Label '${labelName}' is absent from .github/labels.json; update the catalog if this label is still used.`);
+              }
+            };
+
+            const statusMappings = [
+              { label: /feature/, option: process.env.FEATURE_OPTION_ID, name: 'feature' },
+              { label: /bug/, option: process.env.BUG_OPTION_ID, name: 'bug' },
+              { label: /hotfix/, option: process.env.HOTFIX_OPTION_ID, name: 'hotfix' },
+              { label: /release/, option: process.env.RELEASE_OPTION_ID, name: 'release' },
+              { label: /security/, option: process.env.SECURITY_OPTION_ID, name: 'security' }
+            ];
+            statusMappings.forEach(mapping => warnMissingLabel(mapping.name));
+
+            const findOption = () => {
+              for (const mapping of statusMappings) {
+                if (labels.some(label => mapping.label.test(label))) {
+                  return mapping.option;
+                }
+              }
+              return process.env.DEFAULT_OPTION_ID;
+            };
+
+            const statusOptionId = findOption();
+
+            const fetchProjectItem = async () => {
+              const query = `
+                query ($contentId: ID!) {
+                  node(id: $contentId) {
+                    ... on Issue {
+                      projectItems(first: 100) {
+                        nodes {
+                          id
+                          project {
+                            id
+                          }
+                        }
+                      }
+                    }
+                    ... on PullRequest {
+                      projectItems(first: 100) {
+                        nodes {
+                          id
+                          project {
+                            id
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              `;
+
+              const response = await octokit.graphql(query, { contentId });
+              const projectItems = response?.node?.projectItems?.nodes || [];
+              return projectItems.find(item => item.project?.id === projectId)?.id;
+            };
+
+            const createProjectItem = async () => {
+              const mutation = `
+                mutation ($projectId: ID!, $contentId: ID!) {
+                  addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+                    item {
+                      id
+                    }
+                  }
+                }
+              `;
+              const response = await octokit.graphql(mutation, { projectId, contentId });
+              return response.addProjectV2ItemById?.item?.id;
+            };
+
+            const updateField = async (itemId, fieldId, optionId) => {
+              if (!fieldId || !optionId) {
+                core.info('Status field or option ID missing; skipping status update.');
+                return;
+              }
+              const mutation = `
+                mutation ($input: UpdateProjectV2ItemFieldValueInput!) {
+                  updateProjectV2ItemFieldValue(input: $input) {
+                    projectV2Item {
+                      id
+                    }
+                  }
+                }
+              `;
+              await octokit.graphql(mutation, {
+                input: {
+                  projectId,
+                  projectV2ItemId: itemId,
+                  fieldId,
+                  value: {
+                    singleSelectOptionId: optionId
+                  }
+                }
+              });
+            };
+
+            try {
+              core.info(`Syncing ${contentType} #${target.number} to virons-ai Project #1 (${projectId})`);
+              let projectItemId = await fetchProjectItem();
+              if (!projectItemId) {
+                projectItemId = await createProjectItem();
+                core.info(`Created project item ${projectItemId}`);
+              } else {
+                core.info(`Found existing project item ${projectItemId}`);
+              }
+
+              if (projectItemId) {
+                await updateField(projectItemId, statusFieldId, statusOptionId);
+                core.info('Updated status field on project item');
+              } else {
+                core.warning('Unable to locate or create a project item for this content.');
+              }
+            } catch (error) {
+              core.setFailed(`Project sync failed: ${error.message}`);
+            }
